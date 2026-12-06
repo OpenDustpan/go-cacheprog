@@ -76,6 +76,14 @@ type Stats struct {
 	Puts, Uploads, UploadSkips   atomic.Int64
 	RemoteErrors, DroppedUploads atomic.Int64
 	DownloadBytes, UploadBytes   atomic.Int64
+	// FailedUploads counts the uploads that ended with an error.
+	FailedUploads atomic.Int64
+	// LocalBytes counts the output bytes written to the local cache, by
+	// puts and by gets from the remote cache.
+	LocalBytes atomic.Int64
+	// TrimRuns is 1 if Trim ran at close; TrimFiles and TrimBytes tell
+	// what it removed.
+	TrimRuns, TrimFiles, TrimBytes atomic.Int64
 }
 
 type upload struct {
@@ -92,6 +100,8 @@ type runner struct {
 	handlers sync.WaitGroup
 	uploads  chan upload
 	workers  sync.WaitGroup
+	// pending counts the uploads in the queue or in progress.
+	pending  atomic.Int64
 	failures atomic.Int64
 	off      atomic.Bool
 	warned   atomic.Bool
@@ -209,10 +219,18 @@ func (r *runner) finish() {
 		select {
 		case <-done:
 		case <-time.After(timeout):
+			// The uploads that did not end are dropped with the process.
+			r.stats.DroppedUploads.Add(r.pending.Load())
 			_, _ = fmt.Fprintf(r.opts.Log, "go-cacheprog: stopped waiting for uploads after %s\n", timeout)
 		}
 	}
-	if res, err := r.opts.Local.Trim(r.opts.TrimAge); err != nil {
+	res, err := r.opts.Local.Trim(r.opts.TrimAge)
+	if res.Ran {
+		r.stats.TrimRuns.Store(1)
+		r.stats.TrimFiles.Add(int64(res.Files))
+		r.stats.TrimBytes.Add(res.Bytes)
+	}
+	if err != nil {
 		_, _ = fmt.Fprintf(r.opts.Log, "go-cacheprog: trim of the local cache failed: %v\n", err)
 	} else if r.opts.Verbose && res.Ran {
 		_, _ = fmt.Fprintf(r.opts.Log, "go-cacheprog: trim removed %d files, %d bytes\n", res.Files, res.Bytes)
@@ -314,6 +332,7 @@ func (r *runner) fetch(action entry.ID) (entry.Entry, string, error) {
 		}
 		path = p
 		r.stats.DownloadBytes.Add(e.Size)
+		r.stats.LocalBytes.Add(e.Size)
 		return nil
 	})
 	if err != nil {
@@ -348,6 +367,7 @@ func (r *runner) put(req protocol.Request, body []byte) {
 		_ = r.send(protocol.Response{ID: req.ID, Err: err.Error()})
 		return
 	}
+	r.stats.LocalBytes.Add(size)
 	e := entry.Entry{Output: output, Size: size, Time: time.Now().UTC()}
 	if err := r.opts.Local.PutAction(action, e); err != nil {
 		_ = r.send(protocol.Response{ID: req.ID, Err: err.Error()})
@@ -355,9 +375,11 @@ func (r *runner) put(req protocol.Request, body []byte) {
 	}
 	_ = r.send(protocol.Response{ID: req.ID, DiskPath: path})
 	if r.uploads != nil && r.remoteOn() {
+		r.pending.Add(1)
 		select {
 		case r.uploads <- upload{action: action, e: e, path: path}:
 		default:
+			r.pending.Add(-1)
 			r.stats.DroppedUploads.Add(1)
 		}
 	}
@@ -366,16 +388,22 @@ func (r *runner) put(req protocol.Request, body []byte) {
 func (r *runner) uploadWorker() {
 	defer r.workers.Done()
 	for u := range r.uploads {
-		if !r.remoteOn() {
-			r.stats.DroppedUploads.Add(1)
-			continue
-		}
-		if err := r.upload(u); err != nil {
-			r.fail(err)
-			continue
-		}
-		r.ok()
+		r.work(u)
+		r.pending.Add(-1)
 	}
+}
+
+func (r *runner) work(u upload) {
+	if !r.remoteOn() {
+		r.stats.DroppedUploads.Add(1)
+		return
+	}
+	if err := r.upload(u); err != nil {
+		r.stats.FailedUploads.Add(1)
+		r.fail(err)
+		return
+	}
+	r.ok()
 }
 
 // upload sends the output if the server does not have it, then the entry.
