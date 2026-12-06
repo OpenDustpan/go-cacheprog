@@ -38,8 +38,7 @@ const (
 
 // Remote is the part of the remote client that prog uses.
 type Remote interface {
-	GetAction(ctx context.Context, id entry.ID) (entry.Entry, error)
-	GetOutput(ctx context.Context, id entry.ID, fill func(io.Reader) error) error
+	GetResult(ctx context.Context, id entry.ID, fill func(entry.Entry, io.Reader) error) error
 	HasOutput(ctx context.Context, id entry.ID) (bool, error)
 	PutOutput(ctx context.Context, id entry.ID, path string, size int64) error
 	PutAction(ctx context.Context, id entry.ID, e entry.Entry) error
@@ -292,34 +291,33 @@ func (r *runner) get(req protocol.Request) {
 	_ = r.send(hit(req.ID, e, path))
 }
 
-// fetch gets the entry of an action from the remote cache, and its output
-// if the local store does not have it. The local store checks the size and
-// the SHA-256 of the output before it keeps it.
+// fetch gets the entry of an action and its output from the remote cache
+// in one request. If the local store has the output already, it does not
+// read the output. The local store checks the size and the SHA-256 of the
+// output before it keeps it.
 func (r *runner) fetch(action entry.ID) (entry.Entry, string, error) {
 	ctx, cancel := context.WithTimeout(r.ctx, r.opts.RequestTimeout)
 	defer cancel()
-	e, err := r.opts.Remote.GetAction(ctx, action)
+	var e entry.Entry
+	var path string
+	err := r.opts.Remote.GetResult(ctx, action, func(got entry.Entry, body io.Reader) error {
+		e = got
+		if p, ok := r.opts.Local.HasOutput(e.Output, e.Size); ok {
+			path = p
+			return nil
+		}
+		// For an empty output the body is empty: the server keeps no empty
+		// outputs, and PutOutput refuses any byte after the size.
+		p, err := r.opts.Local.PutOutput(e.Output, e.Size, body)
+		if err != nil {
+			return err
+		}
+		path = p
+		r.stats.DownloadBytes.Add(e.Size)
+		return nil
+	})
 	if err != nil {
 		return entry.Entry{}, "", err
-	}
-	path, ok := r.opts.Local.HasOutput(e.Output, e.Size)
-	if !ok && e.Size == 0 {
-		// The server keeps no empty outputs: the entry is enough.
-		if path, err = r.opts.Local.PutOutput(e.Output, 0, bytes.NewReader(nil)); err != nil {
-			return entry.Entry{}, "", err
-		}
-		ok = true
-	}
-	if !ok {
-		err = r.opts.Remote.GetOutput(ctx, e.Output, func(body io.Reader) error {
-			p, err := r.opts.Local.PutOutput(e.Output, e.Size, body)
-			path = p
-			return err
-		})
-		if err != nil {
-			return entry.Entry{}, "", err
-		}
-		r.stats.DownloadBytes.Add(e.Size)
 	}
 	if err := r.opts.Local.PutAction(action, e); err != nil {
 		return entry.Entry{}, "", err

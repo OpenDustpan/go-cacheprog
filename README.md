@@ -44,9 +44,10 @@ for tests.
 
 ## How it works
 
-- **get:** the local cache first. On a local miss, the entry of the action
-  from the remote cache, then its output if the local cache does not have
-  it. The program checks the size and the SHA-256 of each output before it
+- **get:** the local cache first. On a local miss, one request to the
+  remote cache gets the entry of the action and its output. If the local
+  cache has the output already, the program closes the answer after the
+  entry. The program checks the size and the SHA-256 of each output before it
   keeps it: the output ID is the SHA-256 of the output.
 - **put:** the local cache at once, then the remote cache in the background.
   An upload asks first if the server has the output, and sends the entry
@@ -74,9 +75,8 @@ One base URL for each namespace. Under it:
 
 | Request | Answer |
 |---|---|
-| `GET {base}/a/{action ID}` | The entry as JSON, `{"output":"<hex>","size":<n>,"time":"<RFC 3339>"}`, or 404 |
+| `GET {base}/r/{action ID}` | The entry as JSON on one line, `{"output":"<hex>","size":<n>,"time":"<RFC 3339>"}`, a newline, then the output; or 404 if the server has no entry or no output |
 | `PUT {base}/a/{action ID}` | Write the entry |
-| `GET {base}/o/{output ID}` | The output, or 404 |
 | `HEAD {base}/o/{output ID}` | 200 if the server has the output, or 404 |
 | `PUT {base}/o/{output ID}` | Write the output; the server must check that its SHA-256 is the output ID |
 

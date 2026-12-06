@@ -5,6 +5,7 @@ package fakeserver
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -61,6 +62,38 @@ func (s *Server) Objects(kind string) int {
 	return n
 }
 
+// result answers GET r: the entry as stored, a newline, then the stored
+// output, both as is (also damaged ones, for the tests).
+func (s *Server) result(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.objects["a/"+id]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	var e struct {
+		Output string `json:"output"`
+		Size   int64  `json:"size"`
+	}
+	if err := json.Unmarshal(data, &e); err != nil {
+		http.Error(w, "bad stored entry", http.StatusInternalServerError)
+		return
+	}
+	var out []byte
+	if e.Size != 0 {
+		if out, ok = s.objects["o/"+e.Output]; !ok {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	_, _ = w.Write(append(append(bytes.TrimSpace(data), '\n'), out...))
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if len(parts) < 2 {
@@ -76,8 +109,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failure for the test", fail)
 		return
 	}
-	if _, err := entry.ParseID(id); err != nil || (kind != "a" && kind != "o") {
+	if _, err := entry.ParseID(id); err != nil || (kind != "a" && kind != "o" && kind != "r") {
 		http.Error(w, "bad path", http.StatusBadRequest)
+		return
+	}
+	if kind == "r" {
+		s.result(w, r, id)
 		return
 	}
 	key := kind + "/" + id

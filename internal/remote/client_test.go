@@ -52,6 +52,18 @@ func client(t *testing.T, h http.HandlerFunc) *remote.Client {
 	return remote.New(base, "secret-token", 5*time.Second)
 }
 
+func getResult(c *remote.Client, id entry.ID) (entry.Entry, string, error) {
+	var e entry.Entry
+	var body []byte
+	err := c.GetResult(context.Background(), id, func(got entry.Entry, r io.Reader) error {
+		e = got
+		var err error
+		body, err = io.ReadAll(r)
+		return err
+	})
+	return e, string(body), err
+}
+
 func TestClientSendsTokenAndPaths(t *testing.T) {
 	t.Parallel()
 	id := entry.ID(sha256.Sum256([]byte("a")))
@@ -60,28 +72,46 @@ func TestClientSendsTokenAndPaths(t *testing.T) {
 		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
 		http.NotFound(w, r)
 	})
-	if _, err := c.GetAction(context.Background(), id); !errors.Is(err, remote.ErrNotFound) {
-		t.Fatalf("GetAction = %v, want ErrNotFound", err)
+	if _, _, err := getResult(c, id); !errors.Is(err, remote.ErrNotFound) {
+		t.Fatalf("GetResult = %v, want ErrNotFound", err)
 	}
-	if gotPath != "/v1/ns/a/"+id.String() || gotAuth != "Bearer secret-token" {
+	if gotPath != "/v1/ns/r/"+id.String() || gotAuth != "Bearer secret-token" {
 		t.Fatalf("path %q, auth %q", gotPath, gotAuth)
+	}
+}
+
+func TestClientReadsEntryThenOutput(t *testing.T) {
+	t.Parallel()
+	out := entry.ID(sha256.Sum256([]byte("compiled")))
+	line := `{"output":"` + out.String() + `","size":8,"time":"2026-12-06T00:00:00Z"}`
+	c := client(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, line+"\ncompiled") })
+	e, body, err := getResult(c, entry.ID(sha256.Sum256([]byte("a"))))
+	if err != nil || e.Output != out || e.Size != 8 || body != "compiled" {
+		t.Fatalf("GetResult = %+v, %q, %v", e, body, err)
 	}
 }
 
 func TestClientRefusesHostileResponses(t *testing.T) {
 	t.Parallel()
 	id := entry.ID(sha256.Sum256([]byte("a")))
+	good := `{"output":"` + id.String() + `","size":1,"time":"2026-12-06T00:00:00Z"}`
 	for name, body := range map[string]string{
-		"not json":      "<html>",
-		"huge":          strings.Repeat("x", 1<<20),
-		"unknown field": `{"output":"` + id.String() + `","size":1,"time":"2026-12-06T00:00:00Z","x":1}`,
-		"bad output id": `{"output":"../../x","size":1,"time":"2026-12-06T00:00:00Z"}`,
+		"not json":          "<html>\n",
+		"no newline":        good,
+		"empty":             "",
+		"huge line":         strings.Repeat("x", 1<<20),
+		"line over the max": strings.Repeat(" ", entry.MaxJSONSize) + good + "\nx",
+		"unknown field":     `{"output":"` + id.String() + `","size":1,"time":"2026-12-06T00:00:00Z","x":1}` + "\nx",
+		"bad output id":     `{"output":"../../x","size":1,"time":"2026-12-06T00:00:00Z"}` + "\nx",
+		"two entries":       good + good + "\nx",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := client(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) })
-			if _, err := c.GetAction(context.Background(), id); err == nil {
-				t.Fatal("GetAction = nil error")
+			called := false
+			err := c.GetResult(context.Background(), id, func(entry.Entry, io.Reader) error { called = true; return nil })
+			if err == nil || called {
+				t.Fatalf("GetResult = %v, fill called %v", err, called)
 			}
 		})
 	}
@@ -93,8 +123,8 @@ func TestClientServerErrorIsAnErrorOnOneLine(t *testing.T) {
 	c := client(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad\r\nInjected: header", http.StatusInternalServerError)
 	})
-	_, err := c.GetAction(context.Background(), id)
+	_, _, err := getResult(c, id)
 	if err == nil || errors.Is(err, remote.ErrNotFound) || strings.ContainsAny(err.Error(), "\r\n") {
-		t.Fatalf("GetAction = %q", err)
+		t.Fatalf("GetResult = %q", err)
 	}
 }
