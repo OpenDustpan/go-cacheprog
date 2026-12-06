@@ -3,9 +3,9 @@
 // The API has one base URL for each namespace, for example
 // https://cache.example/v1/lane-au. Under it:
 //
-//	GET  {base}/a/{action ID}   the entry of an action as JSON, or 404
+//	GET  {base}/r/{action ID}   the entry of an action as JSON on one line, a
+//	                            newline, then the output; or 404
 //	PUT  {base}/a/{action ID}   write the entry of an action
-//	GET  {base}/o/{output ID}   an output, or 404
 //	HEAD {base}/o/{output ID}   200 if the server has the output, or 404
 //	PUT  {base}/o/{output ID}   write an output; the server checks its SHA-256
 //
@@ -13,6 +13,7 @@
 package remote
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -111,39 +112,37 @@ func sanitize(s string) string {
 	}, s)
 }
 
-// GetAction returns the entry of an action.
-func (c *Client) GetAction(ctx context.Context, id entry.ID) (entry.Entry, error) {
-	res, err := c.do(ctx, http.MethodGet, "/a/"+id.String(), nil, 0)
-	if err != nil {
-		return entry.Entry{}, err
-	}
-	defer func() { _ = res.Body.Close() }()
-	switch res.StatusCode {
-	case http.StatusOK:
-		return entry.Read(res.Body)
-	case http.StatusNotFound:
-		return entry.Entry{}, ErrNotFound
-	default:
-		return entry.Entry{}, statusError(res)
-	}
-}
-
-// GetOutput gives the body of an output to fill, which must read it to the
-// end. The caller checks the size and the SHA-256.
-func (c *Client) GetOutput(ctx context.Context, id entry.ID, fill func(io.Reader) error) error {
-	res, err := c.do(ctx, http.MethodGet, "/o/"+id.String(), nil, 0)
+// GetResult gets the entry of an action and its output in one request. It
+// gives the entry and the body of the output to fill. fill reads the output
+// to the end, or returns without reading it when the output is already
+// known. The caller checks the size and the SHA-256 of the output.
+func (c *Client) GetResult(ctx context.Context, id entry.ID, fill func(entry.Entry, io.Reader) error) error {
+	res, err := c.do(ctx, http.MethodGet, "/r/"+id.String(), nil, 0)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
 	case http.StatusOK:
-		return fill(res.Body)
 	case http.StatusNotFound:
 		return ErrNotFound
 	default:
 		return statusError(res)
 	}
+	br := bufio.NewReaderSize(res.Body, 4096)
+	line, err := br.ReadSlice('\n')
+	if err != nil {
+		// No newline in the first 4096 bytes, or the body ended first.
+		return fmt.Errorf("%w: the answer has no entry line", entry.ErrInvalid)
+	}
+	if len(line) > entry.MaxJSONSize+1 {
+		return fmt.Errorf("%w: the entry is larger than %d bytes", entry.ErrInvalid, entry.MaxJSONSize)
+	}
+	e, err := entry.Read(bytes.NewReader(line[:len(line)-1]))
+	if err != nil {
+		return err
+	}
+	return fill(e, br)
 }
 
 // HasOutput tells if the server has an output.

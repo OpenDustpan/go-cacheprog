@@ -139,10 +139,10 @@ func TestPutThenGetFromAnotherMachine(t *testing.T) {
 		t.Fatalf("get file = %q", data)
 	}
 	// The second get is a local hit and sends no request.
-	before := srv.Count("GET a")
+	before := srv.Count("GET r")
 	res = b.send(protocol.Request{Command: protocol.CmdGet, ActionID: id("action")}, nil)
-	if res.Miss || srv.Count("GET a") != before {
-		t.Fatalf("second get = %+v, remote gets %d -> %d", res, before, srv.Count("GET a"))
+	if res.Miss || srv.Count("GET r") != before {
+		t.Fatalf("second get = %+v, remote gets %d -> %d", res, before, srv.Count("GET r"))
 	}
 	st := b.close()
 	if st.RemoteHits.Load() != 1 || st.LocalHits.Load() != 1 {
@@ -179,6 +179,39 @@ func TestDamagedRemoteOutputIsAMiss(t *testing.T) {
 	g.close()
 }
 
+func TestExtraBytesAfterRemoteOutputIsAMiss(t *testing.T) {
+	t.Parallel()
+	srv := fakeserver.New(t)
+	out := entry.ID(sha256.Sum256([]byte("real output")))
+	e, _ := entry.Entry{Output: out, Size: 11, Time: time.Now()}.Marshal()
+	srv.Set("a", entry.ID(sha256.Sum256([]byte("action"))).String(), e)
+	srv.Set("o", out.String(), []byte("real output and more"))
+	g := start(t, prog.Options{Local: newStore(t), Remote: newRemote(t, srv)})
+	if res := g.send(protocol.Request{Command: protocol.CmdGet, ActionID: id("action")}, nil); !res.Miss {
+		t.Fatalf("get of an output with extra bytes = %+v, want a miss", res)
+	}
+	g.close()
+}
+
+func TestRemoteHitWithLocalOutputDownloadsNothing(t *testing.T) {
+	t.Parallel()
+	srv := fakeserver.New(t)
+	body := []byte("shared output")
+	a := start(t, prog.Options{Local: newStore(t), Remote: newRemote(t, srv)})
+	a.send(protocol.Request{Command: protocol.CmdPut, ActionID: id("one"), OutputID: id(string(body))}, body)
+	a.close()
+	// b has the output locally from another action, then gets "one".
+	b := start(t, prog.Options{Local: newStore(t), Remote: newRemote(t, srv)})
+	b.send(protocol.Request{Command: protocol.CmdPut, ActionID: id("two"), OutputID: id(string(body))}, body)
+	res := b.send(protocol.Request{Command: protocol.CmdGet, ActionID: id("one")}, nil)
+	if res.Miss || res.Size != int64(len(body)) {
+		t.Fatalf("get = %+v", res)
+	}
+	if st := b.close(); st.RemoteHits.Load() != 1 || st.DownloadBytes.Load() != 0 {
+		t.Fatalf("remote hits %d, downloaded %d bytes, want 1 and 0", st.RemoteHits.Load(), st.DownloadBytes.Load())
+	}
+}
+
 func TestRemoteFailuresAreMissesThenRemoteOff(t *testing.T) {
 	t.Parallel()
 	srv := fakeserver.New(t)
@@ -192,7 +225,7 @@ func TestRemoteFailuresAreMissesThenRemoteOff(t *testing.T) {
 		}
 	}
 	g.close()
-	if n := srv.Count("GET a"); n != 5 {
+	if n := srv.Count("GET r"); n != 5 {
 		t.Fatalf("remote gets = %d, want 5 before the remote cache is off", n)
 	}
 	if strings.Count(log.String(), "remote cache off") != 1 {
@@ -285,9 +318,9 @@ func TestOutageIsRememberedAcrossRuns(t *testing.T) {
 		t.Fatalf("outage = %+v, %v", d, ok)
 	}
 	// A run within the minute sends no request.
-	before := srv.Count("GET a")
-	if st := runGets(3); st.SkippedForOutage.Load() != 1 || srv.Count("GET a") != before {
-		t.Fatalf("skipped %d, remote gets %d -> %d", st.SkippedForOutage.Load(), before, srv.Count("GET a"))
+	before := srv.Count("GET r")
+	if st := runGets(3); st.SkippedForOutage.Load() != 1 || srv.Count("GET r") != before {
+		t.Fatalf("skipped %d, remote gets %d -> %d", st.SkippedForOutage.Load(), before, srv.Count("GET r"))
 	}
 	// After the minute, a run tries again, fails again, and doubles the wait.
 	now = now.Add(2 * time.Minute)
@@ -321,7 +354,7 @@ func TestDamagedOutageFileIsIgnored(t *testing.T) {
 	}
 	g := start(t, prog.Options{Local: store, Remote: newRemote(t, srv)})
 	g.send(protocol.Request{Command: protocol.CmdGet, ActionID: id("a")}, nil)
-	if st := g.close(); st.SkippedForOutage.Load() != 0 || srv.Count("GET a") != 1 {
+	if st := g.close(); st.SkippedForOutage.Load() != 0 || srv.Count("GET r") != 1 {
 		t.Fatalf("a damaged outage file kept the remote cache off")
 	}
 }
