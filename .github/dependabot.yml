@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # No module dependencies yet; this entry covers the first one.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: daily
+    # As in OpenDustpan: a version must be 14 days old. Security updates
+    # ignore the cooldown.
+    cooldown:
+      default-days: 14
+  # Actions are pinned to commit SHAs; the cooldown holds a bump until the
+  # release is 14 days old, as for modules.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 14
