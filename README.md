@@ -1,0 +1,82 @@
+# go-cacheprog
+
+A cache program for the go command and golangci-lint. It keeps a build cache
+on the local disk and can share it with other machines through a remote cache
+over HTTPS.
+
+The go command starts it through `GOCACHEPROG`, golangci-lint through
+`GOLANGCI_LINT_CACHEPROG`. It is a plain Go program with no dependencies
+outside the standard library.
+
+## Install
+
+```sh
+GOCACHEPROG= go install github.com/OpenDustpan/go-cacheprog/cmd/go-cacheprog@latest
+```
+
+Install it with `GOCACHEPROG` empty: if `GOCACHEPROG` names a program that
+is not there yet, every go command fails. Set the variables only after the
+install succeeds:
+
+```sh
+export GOCACHEPROG=go-cacheprog
+export GOLANGCI_LINT_CACHEPROG=go-cacheprog
+export GOFLAGS=-trimpath
+```
+
+Use `-trimpath` on every machine that shares a cache. Without it, the go
+command puts the directory of each package into the cache key, and machines
+with other checkout paths never share an entry.
+
+## Configuration
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `GO_CACHEPROG_DIR` | Local cache directory (absolute path) | `<user cache dir>/go-cacheprog` |
+| `GO_CACHEPROG_URL` | Base URL of the remote namespace, for example `https://cache.example/v1/lane-au` | empty: local cache only |
+| `GO_CACHEPROG_TOKEN` | Bearer token for the remote cache | empty: no `Authorization` header |
+| `GO_CACHEPROG_READONLY` | `1`: read from the remote cache, never write to it | `0` |
+| `GO_CACHEPROG_TRIM_AGE` | Remove local files that no build used for this time; `0` turns it off | `24h` |
+| `GO_CACHEPROG_VERBOSE` | `1`: write a summary line to stderr at the end | `0` |
+
+The URL must use https. Plain http is allowed only to a loopback address,
+for tests.
+
+## How it works
+
+- **get:** the local cache first. On a local miss, the entry of the action
+  from the remote cache, then its output if the local cache does not have
+  it. The program checks the size and the SHA-256 of each output before it
+  keeps it: the output ID is the SHA-256 of the output.
+- **put:** the local cache at once, then the remote cache in the background.
+  An upload asks first if the server has the output, and sends the entry
+  last. At the end of the build, the program waits up to 30 seconds for the
+  uploads.
+- **Failures:** a remote failure is a miss, never an error, so a slow or down
+  server cannot fail a build. After 5 failures in a row, the program stops
+  using the remote cache until it exits and writes one line to stderr.
+- **Trim:** at most once an hour, at the end of a build, it removes the local
+  files that no build used for `GO_CACHEPROG_TRIM_AGE`.
+
+The program trusts the remote cache for the entries (which output belongs to
+which action). Give write access only to machines that you trust for the
+builds that read the cache.
+
+## Remote cache API
+
+One base URL for each namespace. Under it:
+
+| Request | Answer |
+|---|---|
+| `GET {base}/a/{action ID}` | The entry as JSON, `{"output":"<hex>","size":<n>,"time":"<RFC 3339>"}`, or 404 |
+| `PUT {base}/a/{action ID}` | Write the entry |
+| `GET {base}/o/{output ID}` | The output, or 404 |
+| `HEAD {base}/o/{output ID}` | 200 if the server has the output, or 404 |
+| `PUT {base}/o/{output ID}` | Write the output; the server must check that its SHA-256 is the output ID |
+
+IDs are 64 lower-case hex characters. The server keeps no empty outputs: an
+entry with size 0 is enough.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
