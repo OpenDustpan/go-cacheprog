@@ -14,6 +14,16 @@
 // The go command and golangci-lint can share one local directory and one
 // namespace: their action IDs do not overlap, and each file is written
 // through a temporary file and a rename.
+//
+// At close, each process appends one line of counters to stats.jsonl in
+// the local cache directory. "go-cacheprog stats" prints the size of the
+// local cache and the sums of stats.jsonl. The stats never leave the
+// machine.
+//
+// Usage:
+//
+//	go-cacheprog              run as the cache program of the go command
+//	go-cacheprog stats [-json] print the local cache and its statistics
 package main
 
 import (
@@ -27,10 +37,20 @@ import (
 	"github.com/OpenDustpan/go-cacheprog/internal/local"
 	"github.com/OpenDustpan/go-cacheprog/internal/prog"
 	"github.com/OpenDustpan/go-cacheprog/internal/remote"
+	"github.com/OpenDustpan/go-cacheprog/internal/stats"
 )
 
 func main() {
-	if err := run(); err != nil {
+	var err error
+	switch args := os.Args[1:]; {
+	case len(args) == 0:
+		err = run()
+	case args[0] == "stats":
+		err = runStats(args[1:], os.Getenv, os.Stdout, time.Now())
+	default:
+		err = fmt.Errorf("unknown command %q; use no argument, or \"stats [-json]\"", args[0])
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "go-cacheprog:", err)
 		os.Exit(1)
 	}
@@ -92,6 +112,7 @@ func parseBool(getenv func(string) string, name string) (bool, error) {
 }
 
 func run() error {
+	start := time.Now()
 	c, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
@@ -115,6 +136,39 @@ func run() error {
 		}
 		opts.Remote = remote.New(base, c.token, 10*time.Second)
 	}
-	_, err = prog.Run(context.Background(), os.Stdin, os.Stdout, opts)
+	st, err := prog.Run(context.Background(), os.Stdin, os.Stdout, opts)
+	if st != nil {
+		// The stats never fail the build: a failure is only logged.
+		if serr := writeStats(store, st, start, time.Now()); serr != nil && c.verbose {
+			fmt.Fprintln(os.Stderr, "go-cacheprog: write the stats:", serr)
+		}
+	}
 	return err
+}
+
+// writeStats appends the counters of this process to the stats file in the
+// local cache directory.
+func writeStats(store *local.Store, st *prog.Stats, start, end time.Time) error {
+	root, err := store.OpenRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	rec := stats.NewRecord(end)
+	rec.DurationMS = end.Sub(start).Milliseconds()
+	rec.Gets = st.Gets.Load()
+	rec.LocalHits = st.LocalHits.Load()
+	rec.RemoteHits = st.RemoteHits.Load()
+	rec.Misses = st.Misses.Load()
+	rec.RemoteErrors = st.RemoteErrors.Load()
+	rec.RemoteBytes = st.DownloadBytes.Load()
+	rec.Puts = st.Puts.Load()
+	rec.LocalBytes = st.LocalBytes.Load()
+	rec.Uploads = st.Uploads.Load()
+	rec.UploadsFailed = st.FailedUploads.Load()
+	rec.UploadsDropped = st.DroppedUploads.Load()
+	rec.TrimRuns = st.TrimRuns.Load()
+	rec.TrimFiles = st.TrimFiles.Load()
+	rec.TrimBytes = st.TrimBytes.Load()
+	return stats.Append(root, rec, stats.MaxFileSize)
 }

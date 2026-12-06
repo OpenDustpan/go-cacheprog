@@ -48,6 +48,19 @@ func Open(dir string) (*Store, error) {
 	return &Store{dir: dir, now: time.Now}, nil
 }
 
+// OpenRoot opens an existing local cache directory as an os.Root, for the
+// files beside the cache, such as the stats file. It does not make the
+// directory. A path through the root cannot leave the directory.
+func OpenRoot(dir string) (*os.Root, error) {
+	if !filepath.IsAbs(dir) {
+		return nil, fmt.Errorf("local cache directory %q is not absolute", dir)
+	}
+	return os.OpenRoot(dir)
+}
+
+// OpenRoot opens the directory of the store as an os.Root.
+func (s *Store) OpenRoot() (*os.Root, error) { return OpenRoot(s.dir) }
+
 // path returns the file of an ID in the kind directory ("a" or "o"). The
 // name comes only from the hex form of the ID, so it cannot leave the
 // directory.

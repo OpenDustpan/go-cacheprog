@@ -28,6 +28,10 @@ Use `-trimpath` on every machine that shares a cache. Without it, the go
 command puts the directory of each package into the cache key, and machines
 with other checkout paths never share an entry.
 
+Run `go-cacheprog` with no argument as the cache program. The only other
+use is `go-cacheprog stats`; see [Local statistics](#local-statistics). Any
+other argument is an error.
+
 ## Configuration
 
 | Variable | Meaning | Default |
@@ -64,6 +68,88 @@ for tests.
   the server (also a 404) removes the file.
 - **Trim:** at most once an hour, at the end of a build, it removes the local
   files that no build used for `GO_CACHEPROG_TRIM_AGE`.
+
+## Local statistics
+
+At the end of each run, the program appends one JSON line with its counters
+to `stats.jsonl` in the local cache directory. It writes no other file for
+the statistics, and it sends them to no server: the statistics stay on the
+machine. A failure to write the line never fails the build; with
+`GO_CACHEPROG_VERBOSE=1` it writes the failure to stderr.
+
+```json
+{"v":1,"time":"2026-12-06T20:35:43.508Z","duration_ms":6507,"gets":178,"local_hits":0,"remote_hits":175,"misses":3,"remote_errors":0,"remote_bytes":31470301,"puts":5,"local_bytes":31524367,"uploads":5,"uploads_failed":0,"uploads_dropped":0,"trim_runs":1,"trim_files":0,"trim_bytes":0}
+```
+
+| Field | Meaning |
+|---|---|
+| `v` | Version of the line format, `1` |
+| `time` | End of the run, UTC |
+| `duration_ms` | Duration of the run, in milliseconds |
+| `gets` | Get requests |
+| `local_hits`, `remote_hits`, `misses` | Gets that the local cache answered, that the remote cache answered, and that neither answered |
+| `remote_errors` | Remote requests that failed (a 404 is not an error) |
+| `remote_bytes` | Output bytes read from the remote cache |
+| `puts` | Put requests |
+| `local_bytes` | Output bytes written to the local cache, by puts and by gets from the remote cache |
+| `uploads` | Uploads to the remote cache that completed |
+| `uploads_failed` | Uploads that failed |
+| `uploads_dropped` | Uploads not done: the queue was full, the remote cache was off, or the 30-second wait at the end expired |
+| `trim_runs` | `1` if the trim ran in this run, else `0` |
+| `trim_files`, `trim_bytes` | Files and bytes that the trim removed |
+
+When the file is larger than 1 MiB after an append, the program keeps only
+the newest half of it. It writes the half to a temporary file and renames
+it. When two runs end at the same time, a line can be lost in this step.
+
+### The stats command
+
+`go-cacheprog stats` prints the local cache and the sums of `stats.jsonl`.
+It reads the same `GO_CACHEPROG_DIR`, reads only files in that directory,
+changes nothing and connects to nothing. Each line gives one fact:
+
+```text
+local cache: /home/ci/.cache/go-cacheprog
+local cache size: 31548463 B (30.1 MiB)
+local cache files: 305
+oldest file: 2026-12-06T20:35:36Z
+newest file: 2026-12-06T20:35:43Z
+stats file: /home/ci/.cache/go-cacheprog/stats.jsonl
+last 24 hours, processes: 2
+last 24 hours, gets: 357
+last 24 hours, local hit rate: 49.9 % (178 of 357 gets)
+last 24 hours, remote hit rate: 49.0 % (175 of 357 gets)
+last 24 hours, misses: 4
+last 24 hours, bytes from the remote cache: 31470301 B (30.0 MiB)
+last 24 hours, bytes trimmed: 0 B
+all records, processes: 2
+all records, gets: 357
+all records, local hit rate: 49.9 % (178 of 357 gets)
+all records, remote hit rate: 49.0 % (175 of 357 gets)
+all records, misses: 4
+all records, bytes from the remote cache: 31470301 B (30.0 MiB)
+all records, bytes trimmed: 0 B
+all records, first: 2026-12-06T20:35:43Z
+all records, last: 2026-12-06T20:35:43Z
+skipped lines: 0
+```
+
+- The size and the file count include all regular files in the directory.
+  Symbolic links are not followed.
+- "Last 24 hours" counts the lines with a time in the 24 hours before now.
+  "All records" counts all valid lines in the file.
+- A hit rate is the part of the gets. With no gets, it is
+  `none (0 gets)`.
+- "Skipped lines" counts the lines that are not a valid record: bad JSON, an
+  unknown field, a value out of range, or a line longer than 4096 bytes.
+
+`go-cacheprog stats -json` prints the same facts as one JSON object, with
+the bytes as numbers, the times in RFC 3339, and the hit rates from 0 to 1
+(`null` with no gets).
+
+The program reads and writes `stats.jsonl` only through the local cache
+directory, and only if it is a regular file: a symbolic link or a directory
+at that name is an error.
 
 The program trusts the remote cache for the entries (which output belongs to
 which action). Give write access only to machines that you trust for the

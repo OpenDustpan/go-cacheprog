@@ -358,3 +358,51 @@ func TestDamagedOutageFileIsIgnored(t *testing.T) {
 		t.Fatalf("a damaged outage file kept the remote cache off")
 	}
 }
+
+func TestStatsCountLocalBytesFailedUploadsAndTrim(t *testing.T) {
+	t.Parallel()
+	srv := fakeserver.New(t)
+	srv.Fail = http.StatusInternalServerError
+	body := []byte("output for the stats")
+	g := start(t, prog.Options{Local: newStore(t), Remote: newRemote(t, srv), TrimAge: time.Hour})
+	g.send(protocol.Request{Command: protocol.CmdPut, ActionID: id("action"), OutputID: id(string(body))}, body)
+	st := g.close()
+	if got := st.LocalBytes.Load(); got != int64(len(body)) {
+		t.Fatalf("local bytes = %d, want %d", got, len(body))
+	}
+	if st.FailedUploads.Load() != 1 || st.Uploads.Load() != 0 {
+		t.Fatalf("failed uploads %d, uploads %d, want 1 and 0", st.FailedUploads.Load(), st.Uploads.Load())
+	}
+	if st.TrimRuns.Load() != 1 {
+		t.Fatalf("trim runs = %d, want 1", st.TrimRuns.Load())
+	}
+}
+
+// stuckRemote never answers an upload until the test ends.
+type stuckRemote struct{ release chan struct{} }
+
+func (r stuckRemote) GetResult(context.Context, entry.ID, func(entry.Entry, io.Reader) error) error {
+	return remote.ErrNotFound
+}
+
+func (r stuckRemote) HasOutput(context.Context, entry.ID) (bool, error) {
+	<-r.release
+	return true, nil
+}
+
+func (r stuckRemote) PutOutput(context.Context, entry.ID, string, int64) error { return nil }
+
+func (r stuckRemote) PutAction(context.Context, entry.ID, entry.Entry) error { return nil }
+
+func TestStatsCountUploadsDroppedAtClose(t *testing.T) {
+	t.Parallel()
+	rem := stuckRemote{release: make(chan struct{})}
+	t.Cleanup(func() { close(rem.release) })
+	g := start(t, prog.Options{Local: newStore(t), Remote: rem, Uploads: 1, FlushTimeout: 50 * time.Millisecond})
+	for _, s := range []string{"one", "two", "three"} {
+		g.send(protocol.Request{Command: protocol.CmdPut, ActionID: id(s), OutputID: id(s)}, []byte(s))
+	}
+	if st := g.close(); st.DroppedUploads.Load() != 3 {
+		t.Fatalf("dropped uploads = %d, want 3", st.DroppedUploads.Load())
+	}
+}
