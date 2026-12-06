@@ -260,3 +260,68 @@ func TestEmptyOutput(t *testing.T) {
 	}
 	b.close()
 }
+
+func TestOutageIsRememberedAcrossRuns(t *testing.T) {
+	t.Parallel()
+	srv := fakeserver.New(t)
+	srv.Fail = http.StatusBadGateway
+	store := newStore(t)
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	runGets := func(n int) *prog.Stats {
+		g := start(t, prog.Options{Local: store, Remote: newRemote(t, srv), Now: clock})
+		for i := 0; i < n; i++ {
+			if res := g.send(protocol.Request{Command: protocol.CmdGet, ActionID: id(now.String() + string(rune('a'+i)))}, nil); !res.Miss {
+				t.Fatalf("get = %+v, want a miss", res)
+			}
+		}
+		return g.close()
+	}
+
+	// First run: 5 failures, then the outage is written for 1 minute.
+	runGets(8)
+	d, ok := store.ReadDown()
+	if !ok || d.Backoff != "1m0s" || !d.Until.Equal(now.Add(time.Minute)) {
+		t.Fatalf("outage = %+v, %v", d, ok)
+	}
+	// A run within the minute sends no request.
+	before := srv.Count("GET a")
+	if st := runGets(3); st.SkippedForOutage.Load() != 1 || srv.Count("GET a") != before {
+		t.Fatalf("skipped %d, remote gets %d -> %d", st.SkippedForOutage.Load(), before, srv.Count("GET a"))
+	}
+	// After the minute, a run tries again, fails again, and doubles the wait.
+	now = now.Add(2 * time.Minute)
+	runGets(8)
+	if d, _ := store.ReadDown(); d.Backoff != "2m0s" {
+		t.Fatalf("backoff = %s, want 2m0s", d.Backoff)
+	}
+	// The wait stops growing at 15 minutes.
+	for i := 0; i < 6; i++ {
+		now = now.Add(time.Hour)
+		runGets(8)
+	}
+	if d, _ := store.ReadDown(); d.Backoff != "15m0s" {
+		t.Fatalf("backoff = %s, want 15m0s", d.Backoff)
+	}
+	// The server is back: the first answer, also a 404, removes the outage.
+	srv.Fail = 0
+	now = now.Add(time.Hour)
+	runGets(1)
+	if _, ok := store.ReadDown(); ok {
+		t.Fatal("the outage stayed after the server answered")
+	}
+}
+
+func TestDamagedOutageFileIsIgnored(t *testing.T) {
+	t.Parallel()
+	srv := fakeserver.New(t)
+	store := newStore(t)
+	if err := store.WriteDown(local.Down{Until: time.Now().Add(time.Hour), Backoff: "nonsense"}); err != nil {
+		t.Fatal(err)
+	}
+	g := start(t, prog.Options{Local: store, Remote: newRemote(t, srv)})
+	g.send(protocol.Request{Command: protocol.CmdGet, ActionID: id("a")}, nil)
+	if st := g.close(); st.SkippedForOutage.Load() != 0 || srv.Count("GET a") != 1 {
+		t.Fatalf("a damaged outage file kept the remote cache off")
+	}
+}

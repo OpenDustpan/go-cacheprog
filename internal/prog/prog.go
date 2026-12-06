@@ -5,8 +5,11 @@
 //
 // The remote cache is optional. Each remote failure is a miss, never an
 // error, so a slow or down server cannot fail a build. After maxFailures
-// failures in a row, the program stops using the remote cache until it
-// exits.
+// failures in a row, the program stops using the remote cache and writes
+// the outage into the local cache directory. The next go commands skip the
+// remote cache until the outage ends: 1 minute after the first cut-off, then
+// twice as long each time up to 15 minutes. The first answer from the
+// server removes the outage.
 package prog
 
 import (
@@ -27,7 +30,11 @@ import (
 	"github.com/OpenDustpan/go-cacheprog/internal/remote"
 )
 
-const maxFailures = 5
+const (
+	maxFailures = 5
+	minBackoff  = time.Minute
+	maxBackoff  = 15 * time.Minute
+)
 
 // Remote is the part of the remote client that prog uses.
 type Remote interface {
@@ -57,14 +64,19 @@ type Options struct {
 	// command shows it on its stderr, so prog writes little.
 	Log     io.Writer
 	Verbose bool
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
 }
 
 // Stats counts what Run did.
 type Stats struct {
 	Gets, LocalHits, RemoteHits, Misses atomic.Int64
-	Puts, Uploads, UploadSkips          atomic.Int64
-	RemoteErrors, DroppedUploads        atomic.Int64
-	DownloadBytes, UploadBytes          atomic.Int64
+	// SkippedForOutage is 1 if a remembered outage kept the remote cache
+	// off for the whole run.
+	SkippedForOutage             atomic.Int64
+	Puts, Uploads, UploadSkips   atomic.Int64
+	RemoteErrors, DroppedUploads atomic.Int64
+	DownloadBytes, UploadBytes   atomic.Int64
 }
 
 type upload struct {
@@ -84,7 +96,10 @@ type runner struct {
 	failures atomic.Int64
 	off      atomic.Bool
 	warned   atomic.Bool
-	stats    Stats
+	// downKnown is set while the local cache holds an outage that this run
+	// has not cleared yet.
+	downKnown atomic.Bool
+	stats     Stats
 }
 
 // Run answers requests from in on out until close or the end of in.
@@ -101,7 +116,22 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, opts Options) (*Stats
 	if opts.RequestTimeout <= 0 {
 		opts.RequestTimeout = 30 * time.Second
 	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	r := &runner{opts: opts, ctx: ctx, out: bufio.NewWriter(out)}
+	if opts.Remote != nil {
+		if d, ok := opts.Local.ReadDown(); ok {
+			r.downKnown.Store(true)
+			if opts.Now().Before(d.Until) {
+				r.off.Store(true)
+				r.stats.SkippedForOutage.Store(1)
+				if opts.Verbose {
+					_, _ = fmt.Fprintf(opts.Log, "go-cacheprog: remote cache skipped until %s after an outage\n", d.Until.UTC().Format(time.RFC3339))
+				}
+			}
+		}
+	}
 	if opts.Remote != nil && !opts.ReadOnly {
 		r.uploads = make(chan upload, 4096)
 		for i := 0; i < opts.Uploads; i++ {
@@ -203,13 +233,30 @@ func (r *runner) remoteOn() bool { return r.opts.Remote != nil && !r.off.Load() 
 func (r *runner) fail(err error) {
 	r.stats.RemoteErrors.Add(1)
 	if r.failures.Add(1) >= maxFailures && !r.off.Swap(true) {
+		backoff := minBackoff
+		if d, ok := r.opts.Local.ReadDown(); ok {
+			if prev, err := time.ParseDuration(d.Backoff); err == nil {
+				backoff = min(max(2*prev, minBackoff), maxBackoff)
+			}
+		}
+		until := r.opts.Now().Add(backoff)
+		if werr := r.opts.Local.WriteDown(local.Down{Until: until, Backoff: backoff.String()}); werr == nil {
+			r.downKnown.Store(true)
+		}
 		if !r.warned.Swap(true) {
-			_, _ = fmt.Fprintf(r.opts.Log, "go-cacheprog: remote cache off for this run after %d failures in a row: %v\n", maxFailures, err)
+			_, _ = fmt.Fprintf(r.opts.Log, "go-cacheprog: remote cache off until %s after %d failures in a row: %v\n",
+				until.UTC().Format(time.RFC3339), maxFailures, err)
 		}
 	}
 }
 
-func (r *runner) ok() { r.failures.Store(0) }
+// ok records an answer from the server, also a 404.
+func (r *runner) ok() {
+	r.failures.Store(0)
+	if r.downKnown.Swap(false) {
+		r.opts.Local.ClearDown()
+	}
+}
 
 func (r *runner) get(req protocol.Request) {
 	r.stats.Gets.Add(1)
@@ -231,7 +278,9 @@ func (r *runner) get(req protocol.Request) {
 	}
 	e, path, err := r.fetch(action)
 	if err != nil {
-		if !errors.Is(err, remote.ErrNotFound) {
+		if errors.Is(err, remote.ErrNotFound) {
+			r.ok()
+		} else {
 			r.fail(err)
 		}
 		r.stats.Misses.Add(1)

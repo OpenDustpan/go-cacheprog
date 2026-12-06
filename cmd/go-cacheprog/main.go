@@ -113,7 +113,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		opts.Remote = remote.New(base, c.token, 30*time.Second)
+		opts.Remote = remote.New(base, c.token, 10*time.Second)
 	}
 	_, err = prog.Run(context.Background(), os.Stdin, os.Stdout, opts)
 	return err

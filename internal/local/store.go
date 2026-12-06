@@ -6,6 +6,7 @@ package local
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -167,6 +168,47 @@ func (s *Store) writeFile(path string, fill func(io.Writer) error) error {
 	}
 	return nil
 }
+
+// Down is the remembered outage of the remote cache, shared by all go
+// commands that use this local cache.
+type Down struct {
+	Until   time.Time `json:"until"`
+	Backoff string    `json:"backoff"`
+}
+
+const downFile = "remote-down.json"
+
+// ReadDown returns the remembered outage. A missing or damaged file is no
+// outage.
+func (s *Store) ReadDown() (Down, bool) {
+	data, err := os.ReadFile(filepath.Join(s.dir, downFile))
+	if err != nil || len(data) > 1024 {
+		return Down{}, false
+	}
+	var d Down
+	if err := json.Unmarshal(data, &d); err != nil {
+		return Down{}, false
+	}
+	if _, err := time.ParseDuration(d.Backoff); err != nil {
+		return Down{}, false
+	}
+	return d, true
+}
+
+// WriteDown remembers an outage.
+func (s *Store) WriteDown(d Down) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	return s.writeFile(filepath.Join(s.dir, downFile), func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// ClearDown forgets the outage.
+func (s *Store) ClearDown() { _ = os.Remove(filepath.Join(s.dir, downFile)) }
 
 // TrimResult tells what Trim removed.
 type TrimResult struct {

@@ -53,8 +53,14 @@ for tests.
   last. At the end of the build, the program waits up to 30 seconds for the
   uploads.
 - **Failures:** a remote failure is a miss, never an error, so a slow or down
-  server cannot fail a build. After 5 failures in a row, the program stops
-  using the remote cache until it exits and writes one line to stderr.
+  server cannot fail a build. Each request waits at most 10 seconds for the
+  answer headers. After 5 failures in a row, the program stops using the
+  remote cache, writes one line to stderr, and writes the outage to
+  `remote-down.json` in the local cache directory. Each go command runs its
+  own copy of the program, so the file is how later commands know: they skip
+  the remote cache until the outage ends. The wait is 1 minute after the
+  first cut-off and doubles each time up to 15 minutes. The first answer from
+  the server (also a 404) removes the file.
 - **Trim:** at most once an hour, at the end of a build, it removes the local
   files that no build used for `GO_CACHEPROG_TRIM_AGE`.
 
